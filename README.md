@@ -1,88 +1,72 @@
 # Black Hole RAG
 
-A local Retrieval-Augmented Generation (RAG) agent for answering questions about black holes. It ingests PDF documents, builds embeddings with a local Ollama model, stores them in a Chroma vector store, and answers free-text questions using a small LLM — entirely on your machine.
+A Retrieval-Augmented Generation (RAG) pipeline that answers questions about black holes by combining dense vector search, an optional keyword (BM25) search, and an LLM via Ollama. Source documents are PDFs stored in the `data/` folder.
 
-## Project Layout
+## Project Structure
 
 ```
 Black Hole RAG/
-├── .python-version               # Pinned to Python 3.14
-├── pyproject.toml                # Project metadata, dependencies, build config
-├── README.md
-├── data/                         # Source PDF documents
+├── pyproject.toml
+├── .python-version
+├── data/                          # Source PDF documents
 │   ├── black_holes_intro.pdf
 │   ├── black_hole_field_guide_booklet.pdf
 │   ├── brief_history_of_black_hole.pdf
 │   └── space_exploration.pdf
-├── chroma.db/                    # Persisted Chroma vector database (auto-generated)
+├── chroma.db/                     # Persisted Chroma vector store (HNSW index + SQLite)
 └── src/
-    └── local_cv_agent/
+    └── black_hole_rag/
         ├── __init__.py
-        ├── main.py               # End-to-end pipeline + sample query
-        ├── loader.py             # Load all PDFs from data/
-        ├── chunker.py            # Split PDFs into manageable chunks
-        ├── embed.py              # Embed chunks and persist / load Chroma store
-        ├── search.py             # BM25 keyword search helper
-        └── generator.py          # LLM-generated answer from retrieved context
+        ├── main.py                # End-to-end pipeline entry point
+        ├── loader.py              # PDF loading
+        ├── chunker.py             # Chunking & chunk quality filtering
+        ├── embed.py               # Embedding + Chroma vector store
+        ├── search.py              # BM25 keyword search
+        └── generator.py           # LLM answer generation (ChatOllama)
 ```
 
-## Requirements
+## What It Does
 
-- Python `3.14` (see `.python-version`)
-- [uv](https://docs.astral.sh/uv/) for dependency management
-- [Ollama](https://ollama.com/) running locally with the embedding/chat models pulled:
-  - Embedding model: `mxbai-embed-large`
-  - Chat model: `qwen3:4b`
+The pipeline in `main.py` runs the following steps in sequence:
+
+1. **Load** — `loader.load_files` reads every `*.pdf` in `data/` using `PyPDFLoader`, returning one document per page and tallying per-file page counts.
+2. **Chunk** — `chunker.chunking` splits the pages with a `RecursiveCharacterTextSplitter` (`chunk_size=1000`, `chunk_overlap=200`).
+3. **Filter** — `chunker.filter_chunks` drops low-quality chunks: any chunk whose text is empty, or where more than 30% of its non-empty lines are 2 characters or fewer, is discarded.
+4. **Embed & Store** — `embed.data_embeddings` builds embeddings with the `mxbai-embed-large` Ollama model and upserts them into a **Chroma** vector store persisted under `chroma.db/`. If the directory already exists it opens the persisted store; otherwise it creates one from the chunks.
+5. **Search** — A query is run through `embeds.similarity_search_with_score(query, k=3)`. `search.py` also provides a `keywoard_search` helper (BM25 via `rank_bm25`) over in-memory chunks, available as an alternate lightweight keyword search.
+6. **Generate** — `generator.answer_question` sends the top chunks to `ChatOllama` (model `qwen3:4b`), building a prompt that instructs the model to answer only from the context and cite the filename and page.
+7. **Relevance gate** — The top similarity score is checked: if the best score is `>= 0.7` it is treated as *irrelevant* and no answer is printed; otherwise the question is sent to the generator and the answer is displayed. (This threshold semantics is as currently coded.)
+
+## Prerequisites
+
+- **Python 3.14** (see `.python-version` / `requires-python`).
+- **[Ollama](https://ollama.com)** running locally with the models pulled:
+  - `mxbai-embed-large` (embedding model)
+  - `qwen3:4b` (chat/LLM model)
+- **PDF source documents** placed in `data/`.
 
 ## Setup
 
-Install dependencies (using `uv`):
+The project uses `uv` (build backend `uv_build`).
 
-```shell
-uv venv
-uv sync
+```bash
+uv sync            # or: uv pip install -e .
 ```
 
-Make sure the required Ollama models are available locally:
-
-```shell
-ollama pull mxbai-embed-large
-ollama pull qwen3:4b
-```
+Key dependencies: `langchain`, `langchain-chroma`, `langchain-community`, `langchain-ollama`, `pypdf`, `rank-bm25`, `pandas`.
 
 ## Usage
 
-The full pipeline is driven from `src/local_cv_agent/main.py`. Run it to load the data, build (or reuse) the vector store, and answer a sample question:
+Run the full pipeline:
 
-```shell
-python -m src.local_cv_agent.main
+```bash
+python -m black_hole_rag.main
 ```
 
-Or run it as the installed console script (declared in `pyproject.toml` as `local-cv-agent`):
+or, with the installed entry point:
 
-```shell
-local-cv-agent
+```bash
+black-hole-rag
 ```
 
-## How It Works
-
-The pipeline in `main.py` runs the following stages in order:
-
-1. **Load** (`loader.py`)
-
-   - Walks `data/` and reads every `*.pdf` with `PyPDFLoader`, producing one LangChain `Document` per page. Carries the file path as the `source` metadata.
-2. **Inspect**
-
-   - Counts total pages, empty pages, and counts chunks contributed by each source file (used for debugging; output is currently commented out).
-3. **Chunk** (`chunker.py`)
-
-   - `chunking()` splits the page documents with `RecursiveCharacterTextSplitter` at `chunk_size=1000` and `chunk_overlap=200`.
-   - `filter_chunks()` removes empty chunks and any chunk where more than 30% of its non-empty lines are very short (≤ 2 characters), which catches noisy or low-value pages.
-4. **Embed & Store** (`embed.py`)
-
-   - `data_embeddings()` creates an `OllamaEmbeddings` encoder (`mxbai-embed-large`) and a persistent `Chroma` collection at `chroma.db/`.
-   - If `chroma.db/` already exists, the existing store is **reused** (no re-embedding). Otherwise it is built from the cleaned chunks and persisted to disk.
-5. **Search** (`search.py`)
-
-   - Vector similarity search is done via `Chroma.similarity_search_with_score(query, k=3)` in `main.py`.
-   - A BM25 keyword search helper (`keywoard_search`) is also available in `search.py` for lexical retrieval
+> Note: `main.py`

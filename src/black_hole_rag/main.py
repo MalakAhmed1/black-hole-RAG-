@@ -66,7 +66,7 @@ embeds = embed.data_embeddings("mxbai-embed-large",clean_chunks,chroma_folder)
 #         print(chunks.page_content[:100])
 
 
-query = "who won the 2026 world cup?"
+query = "what is an event horizon?"
 result = embeds.similarity_search_with_score(query,k=3)
 best_score = result[0][1]
 if best_score >= 0.7:
